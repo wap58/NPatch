@@ -25,6 +25,10 @@ import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.Text
 import io.github.suqi8.coui.kmp.basic.TextField
 import io.github.suqi8.coui.kmp.theme.COUITheme
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
+import top.nkbe.npatch.install.ThirdPartyPackageInstaller
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 private const val SEARCH_URL = "https://modules.lsposed.org/search.json"
@@ -106,6 +110,43 @@ private suspend fun fetchReleases(pkg: String): List<Pair<String, String>> = wit
             }
         }
     }
+}
+
+
+/** 下载模块 APK 到 cache/registry，返回文件 */
+private suspend fun downloadModuleApk(
+    context: Context,
+    url: String,
+    fileName: String,
+    onProgress: (Long, Long) -> Unit,
+): File = withContext(Dispatchers.IO) {
+    val dir = File(context.cacheDir, "registry").apply { mkdirs() }
+    val safe = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "module.apk" }
+    val out = File(dir, safe)
+    val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+    http.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+        val body = resp.body ?: throw IllegalStateException("empty body")
+        val total = body.contentLength()
+        body.byteStream().use { input ->
+            out.outputStream().use { os ->
+                val buf = ByteArray(64 * 1024)
+                var done = 0L
+                var lastEmit = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    os.write(buf, 0, n)
+                    done += n
+                    if (done - lastEmit > 256 * 1024 || (total > 0 && done >= total)) {
+                        lastEmit = done
+                        onProgress(done, total)
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 @Composable
@@ -213,8 +254,12 @@ fun RepositoryScreen(navigator: Navigator) {
     // === 模块详情弹窗 ===
     val sel = selected
     if (sel != null) {
+        val ctx = LocalContext.current
+        val scope = rememberCoroutineScope()
         var releases by remember(sel.pkg) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
         var relLoading by remember(sel.pkg) { mutableStateOf(true) }
+        var installing by remember(sel.pkg) { mutableStateOf(false) }
+        var installMsg by remember(sel.pkg) { mutableStateOf("") }
         LaunchedEffect(sel.pkg) {
             relLoading = true
             releases = runCatching { fetchReleases(sel.pkg) }.getOrDefault(emptyList())
@@ -237,11 +282,42 @@ fun RepositoryScreen(navigator: Navigator) {
                     } else {
                         Text("最新版本:", style = COUITheme.textStyles.body2)
                         Text(releases.first().first)
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "下载地址已复制思路：点下方按钮复制链接到浏览器",
-                            style = COUITheme.textStyles.body2,
-                        )
+                        val apkUrl = releases.first().second
+                        if (apkUrl.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            if (installing) {
+                                Text(installMsg, style = COUITheme.textStyles.body2)
+                            } else {
+                                androidx.compose.material3.Button(
+                                    onClick = {
+                                        installing = true
+                                        installMsg = "准备下载..."
+                                        scope.launch {
+                                            runCatching {
+                                                val name = apkUrl.substringAfterLast('/')
+                                                    .ifBlank { sel.pkg + ".apk" }
+                                                val f = downloadModuleApk(ctx, apkUrl, name) { done, total ->
+                                                    installMsg = if (total > 0)
+                                                        "下载中 ${done * 100 / total}%  (${done / 1024 / 1024}MB / ${total / 1024 / 1024}MB)"
+                                                    else
+                                                        "下载中 ${done / 1024 / 1024}MB"
+                                                }
+                                                installMsg = "下载完成，正在调起安装..."
+                                                val ok = withContext(Dispatchers.Main) {
+                                                    ThirdPartyPackageInstaller.install(ctx, f)
+                                                }
+                                                installMsg = if (ok) "已调起安装器，请按提示完成安装" else "调起安装失败"
+                                            }.onFailure {
+                                                installMsg = "失败: " + (it.message ?: "未知错误")
+                                            }
+                                            installing = false
+                                        }
+                                    },
+                                ) { Text("一键安装") }
+                            }
+                        } else {
+                            Text("该版本无 APK 附件", style = COUITheme.textStyles.body2)
+                        }
                     }
                     Spacer(Modifier.height(16.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
